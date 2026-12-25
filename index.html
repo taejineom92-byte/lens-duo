@@ -47,7 +47,7 @@ p{margin:0}.note{font-size:14px}.err{background:var(--red);color:#fff;border-rad
 </main>
 
 <main id="pair" class="page" hidden>
-<style>#pair h2{font-size:34px}#qr,#ps{display:block;width:100%;max-width:420px;margin:0 auto;aspect-ratio:1;border-radius:12px;background:#fff}#qr{image-rendering:pixelated}#ps{background:#000;border:6px solid var(--ink)}</style>
+<style>#pair h2{font-size:34px}#qr,#ps{display:block;width:100%;max-width:420px;margin:0 auto;aspect-ratio:1;border-radius:12px;background:#fff}#qr{image-rendering:pixelated}#ps{background:#000;border:6px solid var(--ink)}#pm{white-space:pre-line}</style>
 <h2 id="pt"></h2><canvas id="qr" role="img" aria-label="연결용 QR 코드"></canvas><canvas id="ps" width="480" height="480" role="img" aria-label="QR을 찍는 카메라 화면" hidden></canvas>
 <p id="pm" aria-live="polite"></p><button class="main" id="pb"></button><button id="pq">처음으로</button></main>
 
@@ -12552,23 +12552,33 @@ const mine=()=>peers().find(p=>p.sameTab)?.peer;
 const other=()=>{const o=peers().filter(p=>!p.sameTab);return host?(run?.vs?o.find(p=>p.peer===run.vs):o.find(p=>p.presence.host===false)):o.find(p=>p.presence.host===true)};
 
 
-/* phone-to-phone link: WebRTC on the local network, no server. The two QR codes carry the connection details.
+/* phone-to-phone link: WebRTC on the local network, with a public STUN lookup as a fallback for routers that block it. The two QR codes carry the connection details.
    Only game state is sent, never the camera picture. */
-const pack=(sdp,type)=>{
-  const f=(re)=>(sdp.match(re)||[])[1]||'';
-  const c=[...sdp.matchAll(/a=candidate:\S+ 1 udp \d+ (\S+) (\d+) typ host/gi)].map(m=>[m[1],m[2]]).sort((a,b)=>a[0].includes(':')-b[0].includes(':')).slice(0,4);
+const cands=sdp=>{
+  const all=[...sdp.matchAll(/a=candidate:\S+ 1 udp \d+ (\S+) (\d+) typ (host|srflx)/gi)].map(m=>({ip:m[1],port:m[2],s:m[3].toLowerCase()==='srflx'})).filter(c=>!/^(fe80|127\.|::1)/i.test(c.ip));
+  const v6=c=>c.ip.includes(':');
+  return[...all.filter(c=>!c.s&&!v6(c)).slice(0,3),...all.filter(c=>!c.s&&v6(c)).slice(0,2),...all.filter(c=>c.s).slice(0,2)]};
+const pack=(sdp,type,tie)=>{
+  const f=(re)=>(sdp.match(re)||[])[1]||'',u=f(/a=ice-ufrag:(\S+)/);
   const fp=btoa(String.fromCharCode(...f(/a=fingerprint:sha-256 (\S+)/i).split(':').map(x=>parseInt(x,16)))).replace(/=+$/,'');
-  return['LD1',type,f(/a=ice-ufrag:(\S+)/),f(/a=ice-pwd:(\S+)/),fp,c.map(x=>x.join('_')).join(',')].join('!')};
-/* everything read from a QR is checked before it is used */
+  return['LD2',type,tie||u,u,f(/a=ice-pwd:(\S+)/),fp,cands(sdp).map(c=>c.ip+'_'+c.port+(c.s?'_s':'')).join(',')].join('!')};
+/* everything read from a QR is checked before it is used; tie says which offer an answer belongs to */
 const unpack=(text,type)=>{
-  const m=String(text).match(/LD1!([oa])!([A-Za-z0-9+\/]{4,64})!([A-Za-z0-9+\/]{22,128})!([A-Za-z0-9+\/]{43})!((?:[A-Za-z0-9.:-]+_\d{1,5},?)+)$/);
+  const m=String(text).match(/LD2!([oa])!([A-Za-z0-9+\/]{4,64})!([A-Za-z0-9+\/]{4,64})!([A-Za-z0-9+\/]{22,128})!([A-Za-z0-9+\/]{43})!((?:[A-Za-z0-9.:-]+_\d{1,5}(?:_s)?,?)+)$/);
   if(!m||m[1]!==type)return null;
-  const fp=[...atob(m[4]+'=')].map(x=>x.charCodeAt(0).toString(16).padStart(2,'0').toUpperCase()).join(':');
-  const c=m[5].split(',').filter(Boolean).slice(0,4).map((x,i)=>{const[ip,p]=x.split('_');return`a=candidate:${i+1} 1 udp ${2122260223-i*256} ${ip} ${p} typ host\r\n`});
-  /* the guest leaves the host's addresses out and waits to be called, so it can't give up while the answer is being scanned */
-  return{type:type==='o'?'offer':'answer',sdp:`v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:${m[2]}\r\na=ice-pwd:${m[3]}\r\na=fingerprint:sha-256 ${fp}\r\na=setup:${type==='o'?'actpass':'active'}\r\na=mid:0\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n${type==='o'?'':c.join('')}`}};
+  const fp=[...atob(m[5]+'=')].map(x=>x.charCodeAt(0).toString(16).padStart(2,'0').toUpperCase()).join(':');
+  const c=m[6].split(',').filter(Boolean).slice(0,7).map(x=>{const[ip,port,k]=x.split('_');return{ip,port,s:k==='s'}});
+  const lines=c.map((x,i)=>`a=candidate:${i+1} 1 udp ${(x.s?1686052607:2122260223)-i*256} ${x.ip} ${x.port} typ ${x.s?'srflx raddr 0.0.0.0 rport 0':'host'}\r\n`).join('');
+  return{tie:m[2],ips:c.filter(x=>!x.s).map(x=>x.ip),desc:{type:type==='o'?'offer':'answer',sdp:`v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:${m[3]}\r\na=ice-pwd:${m[4]}\r\na=fingerprint:sha-256 ${fp}\r\na=setup:${type==='o'?'actpass':'active'}\r\na=mid:0\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n${lines}`}}};
+/* why did it fail? compare the two phones' local addresses */
+const why=(mine,theirs)=>{
+  const lan=l=>l.filter(x=>/^(192\.168|10|172\.(1[6-9]|2\d|3[01]))\./.test(x)&&!/^192\.0\.0\./.test(x)),a=lan(mine),b=lan(theirs),net=x=>x.split('.').slice(0,3).join('.');
+  const t='\n진단: 나 '+(a.join(', ')||(mine.some(x=>/\.local$/.test(x))?'숨김':'없음'))+' / 친구 '+(b.join(', ')||(theirs.some(x=>/\.local$/.test(x))?'숨김':'없음'));
+  if(!a.length||!b.length)return(a.length?'친구 폰이':b.length?'이 폰이':'두 폰이')+' 와이파이 주소를 알려 주지 않았어요. 모바일 데이터와 VPN을 끄고, 카메라를 허용한 뒤 QR부터 다시 하세요.'+t;
+  if(!a.some(x=>b.some(y=>net(x)===net(y))))return'두 폰이 서로 다른 네트워크에 있어요. 와이파이 이름이 정말 같은지 확인하고 모바일 데이터와 VPN을 끄세요.'+t;
+  return'같은 와이파이지만 공유기가 폰끼리의 통신을 막는 것 같아요. 한 명이 핫스팟을 켜고 다른 한 명이 연결한 뒤 QR부터 다시 하세요.'+t};
 function makeLink(isHost,onOpen){
-  const pc=new RTCPeerConnection({iceServers:[]});
+  const pc=new RTCPeerConnection({iceServers:window.ICE||[{urls:'stun:stun.l.google.com:19302'}]});
   let ch=null,my={},peer={},at=0,sent=0,dirty=true,dead=false;
   const send=()=>{if(ch?.readyState==='open')try{ch.send(JSON.stringify(my));dirty=false;sent=Date.now()}catch{}};
   const beat=setInterval(()=>{if(dirty||Date.now()-sent>900)send()},40);
@@ -12581,8 +12591,9 @@ function makeLink(isHost,onOpen){
     leave:async()=>{dead=true;clearInterval(beat);try{ch?.close();pc.close()}catch{}}};
   return{room,
     offer:async()=>{await pc.setLocalDescription(await pc.createOffer());await gathered();return pack(pc.localDescription.sdp,'o')},
-    answer:async o=>{await pc.setRemoteDescription(o);await pc.setLocalDescription(await pc.createAnswer());await gathered();return pack(pc.localDescription.sdp,'a')},
-    accept:a=>pc.setRemoteDescription(a)};
+    ips:()=>cands(pc.localDescription?.sdp||'').filter(c=>!c.s).map(c=>c.ip),tie:()=>(pc.localDescription?.sdp.match(/a=ice-ufrag:(\S+)/)||[])[1],
+    answer:async o=>{await pc.setRemoteDescription(o.desc);await pc.setLocalDescription(await pc.createAnswer());await gathered();return pack(pc.localDescription.sdp,'a',o.tie)},
+    accept:a=>pc.setRemoteDescription(a.desc)};
 }
 
 /* pairing screen */
@@ -12603,9 +12614,9 @@ async function hostPair(){
     drawQR((location.protocol==='https:'?location.href.split('#')[0]+'#':'')+o);$('pb').disabled=false;
     const showQR=()=>{scan(null);face('친구에게 이 QR을 보여 주세요',false,'친구 폰에 QR이 떴어요');pmsg('1/2 · 친구가 기본 카메라나 게임의 "QR 찍어 참가하기"로 찍으면 돼요. 두 폰은 같은 와이파이나 핫스팟에 있어야 해요.');$('pb').onclick=read};
     const read=()=>{face('친구 폰의 QR을 찍으세요',true,'내 QR 다시 보여 주기');pmsg('2/2 · QR이 네모 안에 꽉 차게 맞추세요.');$('pb').onclick=showQR;
-      scan('a',async a=>{$('pb').hidden=true;pmsg('찾았어요! 연결하는 중이에요.');
-        failT=setTimeout(()=>{face('연결하지 못했어요',true,'QR부터 다시 하기');$('pb').onclick=hostPair;pmsg('두 폰이 같은 와이파이인지 확인하세요. 카페나 학교 와이파이라면 한 명이 핫스팟을 켜고 다른 한 명이 거기에 연결하세요.',true)},15000);
-        try{await L.accept(a)}catch(e){clearTimeout(failT);broken(e)}})};
+      const got=async a=>{if(a.tie!==L.tie()){pmsg('예전 QR이에요. 친구가 "방장 QR 다시 찍기"를 눌러 지금 내 QR을 새로 찍어야 해요.',true);setTimeout(()=>{if(id===pairId&&!$('ps').hidden)scan('a',got)},1200);return}$('pb').hidden=true;pmsg('찾았어요! 연결하는 중이에요.');
+        failT=setTimeout(()=>{face('연결하지 못했어요',true,'QR부터 다시 하기');$('pb').onclick=hostPair;pmsg(why(L.ips(),a.ips),true)},25000);
+        try{await L.accept(a)}catch(e){clearTimeout(failT);broken(e)}};scan('a',got)};
     showQR();
   }catch(e){broken(e)}
 }
@@ -12621,7 +12632,7 @@ function pairTick(){
   const w=vid.videoWidth,h=vid.videoHeight,s=Math.min(w,h);sqg.drawImage(vid,(w-s)/2,(h-s)/2,s,s,0,0,480,480);ps.drawImage(sq,0,0);
   if(!scanFor)return;const d=sqg.getImageData(0,0,480,480),c=jsQR(d.data,480,480,{inversionAttempts:'dontInvert'});if(!c?.data)return;
   const x=unpack(c.data,scanFor);if(x){const f=scanCb;scan(null);try{navigator.vibrate?.(60)}catch{}f(x)}
-  else pmsg(c.data.includes('LD1!')?(scanFor==='a'?'이건 방장 QR이에요. 친구 폰에 뜬 QR을 찍으세요.':'이건 참가자 QR이에요. 방장 폰의 QR을 찍으세요.'):'이 게임의 QR이 아니에요.')
+  else pmsg(/LD1!/.test(c.data)?'두 폰의 게임 버전이 달라요. 둘 다 페이지를 새로고침하세요.':c.data.includes('LD2!')?(scanFor==='a'?'이건 방장 QR이에요. 친구 폰에 뜬 QR을 찍으세요.':'이건 참가자 QR이에요. 방장 폰의 QR을 찍으세요.'):'이 게임의 QR이 아니에요.')
 }
 $('pq').onclick=()=>{stopPair();R=null;show('home')};
 $('make').onclick=()=>withCam(hostPair,true);
